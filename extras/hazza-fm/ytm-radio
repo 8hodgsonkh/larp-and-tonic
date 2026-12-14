@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""ytm-radio RING: plays a YouTube Music app through the game's Hazza FM station (LARP_RADIO=1).
+
+RING is radio.ring in the folder larp.exe is in. Start this before the game; it ends when the game closes.
+Linux with PipeWire or PulseAudio; needs pactl, parec and playerctl, and a YouTube Music desktop app (or a browser tab)
+that playerctl lists.
+
+* the app's sound goes into a hidden sink while the station plays, so it is heard only through the game
+* the app plays while the game takes audio, and is paused when it stops (out of the car, radio off, another station)
+* its "Artist - Title" is shown in the radio list
+
+EasyEffects pulls apps back onto its own sink. If you use it, save a preset that excludes the app and give both names:
+YTM_RADIO_EE_IN=<preset while the game runs> YTM_RADIO_EE_OUT=<preset afterwards>
+"""
+import json, os, struct, subprocess, sys, threading, time
+
+if len(sys.argv) != 2:
+    sys.exit(__doc__)
+RING = os.path.expanduser(sys.argv[1])
+RATE, CH, CAP = 48000, 2, 48000 * 8      # 8 s of audio (larp reads ~1 s behind)
+HEADER = 512
+SINK = "larp_radio"
+
+def say(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+def run(*cmd):
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+def game_up():
+    return any(open(f"/proc/{p}/comm").read().strip() == "main" for p in os.listdir("/proc") if p.isdigit() and os.path.exists(f"/proc/{p}/comm"))
+
+def is_ytm(pid):
+    """Whether process `pid` or one of its parents is the YouTube Music app (it reports itself as Chromium)."""
+    for _ in range(8):
+        try:
+            if "youtube-music" in open(f"/proc/{pid}/cmdline").read():
+                return True
+            pid = int(open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            return False
+        if pid <= 1:
+            return False
+    return False
+
+def player():
+    for name in run("playerctl", "-l").stdout.split():
+        if "youtube" in name.lower():
+            return name
+        if name.startswith("chromium.instance") and name[17:].isdigit() and is_ytm(int(name[17:])):
+            return name
+    return None
+
+def client_pids():
+    try:
+        return {str(c["index"]): c.get("properties", {}).get("application.process.id")
+                for c in json.loads(run("pactl", "-f", "json", "list", "clients").stdout or "[]")}
+    except json.JSONDecodeError:
+        return {}
+
+def ctl(cmd):
+    p = player()
+    if p:
+        run("playerctl", "-p", p, cmd)
+    return p
+
+# the ring
+with open(RING, "wb") as f:
+    f.write(struct.pack("<4sIIIII", b"YTMR", 1, RATE, CH, CAP, 0).ljust(HEADER, b"\0"))
+    f.write(b"\0" * (CAP * CH * 4))
+# positional reads/writes only: the capture thread and the main loop share the file (a shared seek position once
+# made the main loop read garbage as "active" and press play for a second)
+ringfd = os.open(RING, os.O_RDWR)
+def put_u64(at, v):
+    os.pwrite(ringfd, struct.pack("<Q", v), at)
+def get_u32(at):
+    return struct.unpack("<I", os.pread(ringfd, 4, at))[0]
+
+# the sink, and the app's sound onto it
+mod = run("pactl", "load-module", "module-null-sink", f"sink_name={SINK}",
+          "sink_properties=device.description=larp-radio").stdout.strip()
+say("null sink module", mod)
+
+def sink_index(name):
+    try:
+        for s in json.loads(run("pactl", "-f", "json", "list", "sinks").stdout or "[]"):
+            if s.get("name") == name:
+                return str(s.get("index"))
+    except json.JSONDecodeError:
+        pass
+    return None
+
+def move_app(into_game):
+    """The app's sound into the game's hidden sink (station on), or back to the default output (station off: the
+    app can then be used as normal while the game runs)."""
+    try:
+        inputs = json.loads(run("pactl", "-f", "json", "list", "sink-inputs").stdout or "[]")
+    except json.JSONDecodeError:
+        return
+    ours = sink_index(SINK)
+    default = HOME_SINK if sink_index(HOME_SINK) is not None else run("pactl", "get-default-sink").stdout.strip()
+    pids = client_pids()
+    for i in inputs:
+        props = i.get("properties", {})
+        pid = props.get("application.process.id") or pids.get(str(i.get("client")))
+        name = " ".join(str(props.get(k, "")) for k in ("application.name", "application.process.binary", "media.name")).lower()
+        if not ("youtube" in name or (pid and str(pid).isdigit() and is_ytm(int(pid)))):
+            continue
+        here = str(i.get("sink"))
+        if into_game and here != ours:
+            run("pactl", "move-sink-input", str(i["index"]), SINK)
+        elif not into_game and ours is not None and here == ours:
+            run("pactl", "move-sink-input", str(i["index"]), default)
+
+stop = False
+wpos = 0
+def capture():
+    """Records the hidden sink into the ring. parec is restarted whenever it ends or stalls for a second
+    (an EasyEffects restart re-wires PipeWire and once left it connected but receiving nothing)."""
+    global wpos
+    import select
+    frame = CH * 4
+    while not stop:
+        rec = subprocess.Popen(["parec", "-d", f"{SINK}.monitor", "--format=float32le", f"--rate={RATE}",
+                                f"--channels={CH}", "--latency-msec=10"], stdout=subprocess.PIPE)
+        fd = rec.stdout.fileno(); quiet = 0.0
+        while not stop:
+            r, _, _ = select.select([fd], [], [], 0.25)
+            if not r:
+                quiet += 0.25
+                if quiet >= 1.0 and playing:      # the app plays but nothing arrives: reconnect
+                    say("capture stalled: restarting parec")
+                    break
+                continue
+            data = os.read(fd, frame * 240)
+            if not data:
+                break
+            quiet = 0.0
+            frames = len(data) // frame
+            if not frames:
+                continue
+            at = wpos % CAP
+            first = min(frames, CAP - at)
+            os.pwrite(ringfd, data[: first * frame], HEADER + at * frame)
+            if frames > first:
+                os.pwrite(ringfd, data[first * frame: frames * frame], HEADER)
+            wpos += frames
+            put_u64(24, wpos)
+        rec.terminate()
+        time.sleep(0.2)
+
+
+# Pausing/unpausing can make the app open a new audio stream, which starts on the normal output: moved only at the
+# next 0.25 s look, its first moments played out loud outside the game. Watch PipeWire's events instead and move
+# a new stream the moment it appears (while the station is on).
+want_in = False
+def watch_new_streams():
+    w = subprocess.Popen(["pactl", "subscribe"], stdout=subprocess.PIPE, text=True)
+    for line in w.stdout:
+        if stop:
+            break
+        if "'new' on sink-input" in line and want_in:
+            move_app(True)
+    w.kill()
+threading.Thread(target=watch_new_streams, daemon=True).start()
+say("capturing", SINK)
+
+def ee_preset(name):
+    if name:
+        r = subprocess.run(["timeout", "8", "easyeffects", "-l", name], capture_output=True, text=True)
+        say("easyeffects: preset", name, "(rc %d)" % r.returncode)
+
+HOME_SINK = run("pactl", "get-default-sink").stdout.strip()   # where the app plays normally
+ee_preset(os.environ.get("YTM_RADIO_EE_IN"))
+playing = False
+threading.Thread(target=capture, daemon=True).start()
+
+# start paused: nothing plays until the game takes the station
+ctl("pause")
+playing, last_active, last_change, title = False, 0, 0.0, ""
+waited = 0
+while not game_up() and waited < 300:
+    time.sleep(1); waited += 1
+try:
+    while game_up():
+        a = get_u32(40)
+        if a != last_active:
+            last_active, last_change = a, time.time()
+        on = time.time() - last_change < 1.0
+        want_in = on
+        move_app(on)
+        if on and not playing:
+            ctl("play"); playing = True; say("station on: play")
+        elif not on and playing:
+            ctl("pause"); playing = False; say("station off: pause")
+        p = player()
+        if p:
+            t = run("playerctl", "-p", p, "metadata", "--format", "{{artist}} - {{title}}").stdout.strip()
+            if t and t != title:
+                title = t
+                b = t.encode()[:255]
+                os.pwrite(ringfd, b + b"\0" * (256 - len(b)), 48)
+                say("track", t)
+        time.sleep(0.25)
+finally:
+    stop = True
+    ctl("pause")
+    if mod.isdigit():
+        run("pactl", "unload-module", mod)   # the app's sound goes back to the default output
+    ee_preset(os.environ.get("YTM_RADIO_EE_OUT"))
+    say("game closed: sink removed, app paused")
